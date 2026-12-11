@@ -1,6 +1,11 @@
 import { clamp, RgbColor } from './colorMath';
 
-export type BleProtocolId = 'elk_bledom' | 'happy_lighting' | 'magic_led' | 'custom';
+export type BleProtocolId =
+  | 'elk_bledom'
+  | 'happy_lighting'
+  | 'magic_led'
+  | 'jieli_ilink'
+  | 'custom';
 
 export interface BleProtocolProfile {
   id: BleProtocolId;
@@ -31,6 +36,15 @@ export const BLE_PROTOCOLS: Record<BleProtocolId, BleProtocolProfile> = {
     descriptionBn: 'HappyLighting ও Triones চিপসেট ভিত্তিক RGB ল্যাম্পের জন্য (FFD5/FFD9)।',
     descriptionEn: 'Protocol for HappyLighting and Triones RGB LED lamp chipsets (FFD5/FFD9).',
   },
+  jieli_ilink: {
+    id: 'jieli_ilink',
+    name: 'JieLi / iLink Smart Lamp',
+    chipsets: 'G63-BLE, NH-69, iLink, SmartLight',
+    serviceUuid: '0000ae30-0000-1000-8000-00805f9b34fb',
+    writeCharUuid: '0000ae01-0000-1000-8000-00805f9b34fb',
+    descriptionBn: 'JieLi ও iLink স্পিকার-ল্যাম্প চিপসেটের জন্য (AE30/AE01 বা A032)।',
+    descriptionEn: 'For JieLi and iLink Bluetooth speaker-lamp chipsets (AE30/AE01 or A032).',
+  },
   magic_led: {
     id: 'magic_led',
     name: 'MagicLED / Zengge',
@@ -52,15 +66,47 @@ export const BLE_PROTOCOLS: Record<BleProtocolId, BleProtocolProfile> = {
 };
 
 export const OPTIONAL_BLE_SERVICES: string[] = [
+  // ELK-BLEDOM / LotusLantern / Generic FFxx LED services
   '0000fff0-0000-1000-8000-00805f9b34fb',
+  '0000ff00-0000-1000-8000-00805f9b34fb',
+  '0000ff10-0000-1000-8000-00805f9b34fb',
+  '0000ff12-0000-1000-8000-00805f9b34fb',
+  '0000ff20-0000-1000-8000-00805f9b34fb',
+  '0000ffb0-0000-1000-8000-00805f9b34fb',
+  '0000ffc0-0000-1000-8000-00805f9b34fb',
+  '0000ffa0-0000-1000-8000-00805f9b34fb',
+  '0000ff90-0000-1000-8000-00805f9b34fb',
+  // HappyLighting / Triones / LEDBLE
+  '0000ffd0-0000-1000-8000-00805f9b34fb',
   '0000ffd5-0000-1000-8000-00805f9b34fb',
-  '0000ffe5-0000-1000-8000-00805f9b34fb',
+  // MagicLED / Zengge / HM-10 UART
   '0000ffe0-0000-1000-8000-00805f9b34fb',
+  '0000ffe5-0000-1000-8000-00805f9b34fb',
+  // JieLi / Bluetrum / Smart G-Lamp / iLink
   '0000ae00-0000-1000-8000-00805f9b34fb',
   '0000ae01-0000-1000-8000-00805f9b34fb',
+  '0000ae10-0000-1000-8000-00805f9b34fb',
   '0000ae30-0000-1000-8000-00805f9b34fb',
-  '0000ffb0-0000-1000-8000-00805f9b34fb',
+  '0000ae3a-0000-1000-8000-00805f9b34fb',
+  '0000af00-0000-1000-8000-00805f9b34fb',
+  '0000a032-0000-1000-8000-00805f9b34fb',
+  '0000a040-0000-1000-8000-00805f9b34fb',
+  // Tuya / Generic smart bulb & speaker BLE services
+  '00001910-0000-1000-8000-00805f9b34fb',
+  '0000fd50-0000-1000-8000-00805f9b34fb',
+  '0000fe00-0000-1000-8000-00805f9b34fb',
+  '0000fe59-0000-1000-8000-00805f9b34fb',
+  '0000fa00-0000-1000-8000-00805f9b34fb',
+  '0000f000-0000-1000-8000-00805f9b34fb',
+  '0000e0ff-0000-1000-8000-00805f9b34fb',
+  '0000cc00-0000-1000-8000-00805f9b34fb',
+  '00001000-0000-1000-8000-00805f9b34fb',
+  // Nordic UART & ISSC Transparent UART
+  '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
+  '49535343-fe7d-4ae5-8fa9-9fafd205e455',
+  // Standard GATT Device Info & Battery
   '0000180a-0000-1000-8000-00805f9b34fb',
+  '0000180f-0000-1000-8000-00805f9b34fb',
 ];
 
 export type SceneId =
@@ -181,6 +227,12 @@ export function encodePowerPacket(protocol: BleProtocolId, isOn: boolean): Uint8
   if (protocol === 'happy_lighting' || protocol === 'magic_led') {
     return new Uint8Array([0xcc, isOn ? 0x23 : 0x24, 0x33]);
   }
+  if (protocol === 'jieli_ilink') {
+    // JieLi / iLink Smart Lamp power frame: 55 AA 01 08 01 <01|00> <checksum>
+    const stateByte = isOn ? 0x01 : 0x00;
+    const checksum = (0x01 + 0x08 + 0x01 + stateByte) & 0xff;
+    return new Uint8Array([0x55, 0xaa, 0x01, 0x08, 0x01, stateByte, checksum]);
+  }
   // ELK-BLEDOM / LotusLantern / Custom default
   return new Uint8Array([
     0x7e,
@@ -203,6 +255,11 @@ export function encodeColorPacket(protocol: BleProtocolId, color: RgbColor): Uin
   if (protocol === 'happy_lighting' || protocol === 'magic_led') {
     return new Uint8Array([0x56, r, g, b, 0x00, 0xf0, 0xaa]);
   }
+  if (protocol === 'jieli_ilink') {
+    // JieLi / iLink RGB frame: 55 AA 03 08 03 R G B <checksum>
+    const checksum = (0x03 + 0x08 + 0x03 + r + g + b) & 0xff;
+    return new Uint8Array([0x55, 0xaa, 0x03, 0x08, 0x03, r, g, b, checksum]);
+  }
   return new Uint8Array([0x7e, 0x00, 0x05, 0x03, r, g, b, 0x00, 0xef]);
 }
 
@@ -220,6 +277,11 @@ export function encodeBrightnessPacket(
       b: Math.round(currentColor.b * scale),
     });
   }
+  if (protocol === 'jieli_ilink') {
+    const scaled = Math.round((level / 100) * 255);
+    const checksum = (0x01 + 0x08 + 0x02 + scaled) & 0xff;
+    return new Uint8Array([0x55, 0xaa, 0x01, 0x08, 0x02, scaled, checksum]);
+  }
   return new Uint8Array([0x7e, 0x00, 0x01, level, 0x00, 0x00, 0x00, 0x00, 0xef]);
 }
 
@@ -234,6 +296,11 @@ export function encodeScenePacket(
     const delay = Math.round(clamp(32 - (speed / 100) * 31, 1, 31));
     return new Uint8Array([0xbb, scene.happyModeByte, delay, 0x44]);
   }
+  if (protocol === 'jieli_ilink') {
+    const modeIdx = (scene.elkModeByte - 0x85) & 0xff;
+    const checksum = (0x02 + 0x08 + 0x06 + modeIdx + speed) & 0xff;
+    return new Uint8Array([0x55, 0xaa, 0x02, 0x08, 0x06, modeIdx, speed, checksum]);
+  }
   return new Uint8Array([0x7e, 0x00, 0x03, scene.elkModeByte, 0x03, 0x00, 0x00, 0x00, 0xef]);
 }
 
@@ -242,6 +309,10 @@ export function encodeSpeedPacket(protocol: BleProtocolId, speedPercent: number)
   if (protocol === 'happy_lighting' || protocol === 'magic_led') {
     const delay = Math.round(clamp(32 - (speed / 100) * 31, 1, 31));
     return new Uint8Array([0xbb, 0x25, delay, 0x44]);
+  }
+  if (protocol === 'jieli_ilink') {
+    const checksum = (0x01 + 0x08 + 0x07 + speed) & 0xff;
+    return new Uint8Array([0x55, 0xaa, 0x01, 0x08, 0x07, speed, checksum]);
   }
   return new Uint8Array([0x7e, 0x00, 0x02, speed, 0x00, 0x00, 0x00, 0x00, 0xef]);
 }
@@ -255,6 +326,10 @@ export function encodeTimeSyncPacket(protocol: BleProtocolId, date: Date): Uint8
 
   if (protocol === 'happy_lighting' || protocol === 'magic_led') {
     return new Uint8Array([0x10, 0x14, hours, minutes, seconds, weekday, 0x0f]);
+  }
+  if (protocol === 'jieli_ilink') {
+    const checksum = (0x04 + 0x08 + 0x09 + hours + minutes + seconds + weekday) & 0xff;
+    return new Uint8Array([0x55, 0xaa, 0x04, 0x08, 0x09, hours, minutes, seconds, weekday, checksum]);
   }
   return new Uint8Array([0x7e, 0x00, 0x83, hours, minutes, seconds, weekday, 0x00, 0xef]);
 }
@@ -302,7 +377,10 @@ export function parseHexCommand(input: string): Uint8Array | null {
 export function detectProtocolFromServices(serviceUuids: string[]): BleProtocolId {
   const lower = serviceUuids.map((u) => u.toLowerCase());
   if (lower.some((u) => u.includes('fff0'))) return 'elk_bledom';
-  if (lower.some((u) => u.includes('ffd5'))) return 'happy_lighting';
+  if (lower.some((u) => u.includes('ffd5') || u.includes('ffd0'))) return 'happy_lighting';
+  if (lower.some((u) => u.includes('ae30') || u.includes('a032') || u.includes('a040'))) {
+    return 'jieli_ilink';
+  }
   if (lower.some((u) => u.includes('ffe5') || u.includes('ffe0'))) return 'magic_led';
   return 'custom';
 }

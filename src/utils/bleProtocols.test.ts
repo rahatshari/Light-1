@@ -75,12 +75,24 @@ test('detectProtocolFromServices maps known BLE UUIDs to chipset profiles', () =
     'happy_lighting'
   );
   assert.equal(
+    detectProtocolFromServices(['0000ae30-0000-1000-8000-00805f9b34fb']),
+    'jieli_ilink'
+  );
+  assert.equal(
     detectProtocolFromServices(['0000ffe5-0000-1000-8000-00805f9b34fb']),
     'magic_led'
   );
   assert.equal(
     detectProtocolFromServices(['00001800-0000-1000-8000-00805f9b34fb']),
     'custom'
+  );
+});
+
+test('JieLi / iLink protocol encodes checksummed power and RGB frames', () => {
+  assert.equal(formatBytesHex(encodePowerPacket('jieli_ilink', true)), '55 AA 01 08 01 01 0B');
+  assert.equal(
+    formatBytesHex(encodeColorPacket('jieli_ilink', { r: 255, g: 0, b: 0 })),
+    '55 AA 03 08 03 FF 00 00 0D'
   );
 });
 

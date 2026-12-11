@@ -13,6 +13,16 @@ export interface DiscoveredCharacteristic {
   canNotify: boolean;
 }
 
+export type BleErrorCode =
+  | 'UNSUPPORTED_BROWSER'
+  | 'USER_CANCELLED'
+  | 'GATT_CONNECT_FAILED'
+  | 'NO_MATCHING_SERVICES'
+  | 'NO_WRITABLE_CHAR'
+  | 'SECURITY_BLOCKED'
+  | 'WRITE_FAILED'
+  | 'UNKNOWN';
+
 export interface BleConnectionSnapshot {
   supported: boolean;
   status: 'disconnected' | 'connecting' | 'connected';
@@ -22,7 +32,9 @@ export interface BleConnectionSnapshot {
   activeServiceUuid: string | null;
   activeCharUuid: string | null;
   discovered: DiscoveredCharacteristic[];
+  errorCode: BleErrorCode | null;
   errorMessage: string | null;
+  diagnosticLogs: string[];
 }
 
 // Minimal Web Bluetooth type declarations for strict TypeScript builds
@@ -71,6 +83,44 @@ export function isWebBluetoothSupported(): boolean {
   return Boolean((navigator as NavigatorWithBluetooth).bluetooth);
 }
 
+export function classifyBluetoothError(err: unknown): {
+  code: BleErrorCode;
+  rawMessage: string;
+} {
+  if (err instanceof Error && err.message === 'WEB_BLUETOOTH_UNSUPPORTED') {
+    return { code: 'UNSUPPORTED_BROWSER', rawMessage: err.message };
+  }
+  const name = err instanceof DOMException ? err.name : err instanceof Error ? err.name : '';
+  const msg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  const lower = msg.toLowerCase();
+
+  if (name === 'NotFoundError' && lower.includes('cancel')) {
+    return { code: 'USER_CANCELLED', rawMessage: msg };
+  }
+  if (name === 'NotFoundError' && lower.includes('no services')) {
+    return { code: 'NO_MATCHING_SERVICES', rawMessage: msg };
+  }
+  if (name === 'NotFoundError') {
+    return { code: 'USER_CANCELLED', rawMessage: msg };
+  }
+  if (name === 'SecurityError' || name === 'NotAllowedError') {
+    return { code: 'SECURITY_BLOCKED', rawMessage: msg };
+  }
+  if (
+    name === 'NetworkError' ||
+    lower.includes('gatt') ||
+    lower.includes('connect') ||
+    lower.includes('disconnected')
+  ) {
+    return { code: 'GATT_CONNECT_FAILED', rawMessage: msg };
+  }
+  return { code: 'UNKNOWN', rawMessage: msg };
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
 export class LampBluetoothClient {
   private device: WebBleDevice | null = null;
   private writeChar: WebBleCharacteristic | null = null;
@@ -83,9 +133,11 @@ export class LampBluetoothClient {
     customServices: string[] = [],
     onDisconnect?: () => void
   ): Promise<BleConnectionSnapshot> {
+    const logs: string[] = [];
     const nav = navigator as NavigatorWithBluetooth;
     if (!nav.bluetooth) {
-      throw new Error('WEB_BLUETOOTH_UNSUPPORTED');
+      logs.push('Web Bluetooth API unavailable in this browser.');
+      throw Object.assign(new Error('WEB_BLUETOOTH_UNSUPPORTED'), { logs });
     }
 
     const services = Array.from(
@@ -95,17 +147,83 @@ export class LampBluetoothClient {
       ])
     );
 
+    logs.push(`Opening BLE device chooser (${services.length} lamp services enabled)...`);
     const device = await nav.bluetooth.requestDevice({
       acceptAllDevices: true,
       optionalServices: services,
     });
 
+    const deviceLabel = device.name || 'Unnamed BLE Device';
+    logs.push(`Selected device: "${deviceLabel}"`);
+
     if (!device.gatt) {
-      throw new Error('GATT_UNAVAILABLE');
+      logs.push('Device does not expose a BLE GATT server (Classic Bluetooth only).');
+      throw Object.assign(new Error('GATT Server unavailable on this device'), {
+        logs,
+        deviceName: deviceLabel,
+      });
     }
 
-    const server = await device.gatt.connect();
-    const primaryServices = await server.getPrimaryServices();
+    // Retry GATT connect up to 3 times (Android Chrome frequently drops attempt #1)
+    let server: WebBleServer | null = null;
+    let lastConnectError: unknown = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        logs.push(`Connecting GATT server (attempt ${attempt}/3)...`);
+        server = await device.gatt.connect();
+        if (server.connected) {
+          logs.push('GATT connection established.');
+          break;
+        }
+      } catch (err) {
+        lastConnectError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        logs.push(`Attempt ${attempt} failed: ${msg}`);
+        if (attempt < 3) {
+          await delay(450);
+        }
+      }
+    }
+
+    if (!server || !server.connected) {
+      throw Object.assign(
+        lastConnectError instanceof Error
+          ? lastConnectError
+          : new Error('GATT connection failed after 3 attempts'),
+        { logs, deviceName: deviceLabel }
+      );
+    }
+
+    // Brief settle delay before service discovery for cheap BLE lamp chips
+    await delay(250);
+
+    let primaryServices: WebBleService[] = [];
+    try {
+      logs.push('Discovering primary GATT services...');
+      primaryServices = await server.getPrimaryServices();
+      logs.push(`Discovered ${primaryServices.length} accessible service(s).`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logs.push(`Service discovery failed: ${msg}`);
+      // Keep GATT connected snapshot with clear diagnostic error instead of throwing raw crash
+      this.cleanupDeviceListeners();
+      this.device = device;
+      this.writeChar = null;
+      this.charMap.clear();
+      return {
+        supported: true,
+        status: 'connected',
+        deviceName: deviceLabel,
+        deviceId: device.id,
+        detectedProtocol: 'custom',
+        activeServiceUuid: null,
+        activeCharUuid: null,
+        discovered: [],
+        errorCode: 'NO_MATCHING_SERVICES',
+        errorMessage: msg,
+        diagnosticLogs: logs,
+      };
+    }
 
     this.charMap.clear();
     const discovered: DiscoveredCharacteristic[] = [];
@@ -124,17 +242,19 @@ export class LampBluetoothClient {
             canNotify: Boolean(char.properties.notify),
           };
           discovered.push(entry);
-          this.charMap.set(`${service.uuid.toLowerCase()}::${char.uuid.toLowerCase()}`, char);
+          this.charMap.set(
+            `${service.uuid.toLowerCase()}::${char.uuid.toLowerCase()}`,
+            char
+          );
         }
       } catch {
-        // Some generic GAP/GATT services restrict characteristic enumeration
+        logs.push(`Skipped restricted service ${service.uuid}`);
       }
     }
 
     const detectedProtocol = detectProtocolFromServices(serviceUuids);
     const preferred = BLE_PROTOCOLS[detectedProtocol];
 
-    // Pick best matching writable characteristic
     let chosenChar: WebBleCharacteristic | null = null;
     let chosenServiceUuid: string | null = null;
     let chosenCharUuid: string | null = null;
@@ -145,7 +265,9 @@ export class LampBluetoothClient {
       chosenServiceUuid = preferred.serviceUuid;
       chosenCharUuid = preferred.writeCharUuid;
     } else {
-      const firstWritable = discovered.find((d) => d.canWriteWithoutResponse || d.canWrite);
+      const firstWritable = discovered.find(
+        (d) => d.canWriteWithoutResponse || d.canWrite
+      );
       if (firstWritable) {
         chosenChar =
           this.charMap.get(
@@ -154,6 +276,16 @@ export class LampBluetoothClient {
         chosenServiceUuid = firstWritable.serviceUuid;
         chosenCharUuid = firstWritable.characteristicUuid;
       }
+    }
+
+    if (chosenChar) {
+      logs.push(
+        `Matched protocol: ${preferred.name} (Write char: ${chosenCharUuid}).`
+      );
+    } else {
+      logs.push(
+        `Connected, but found 0 writable LED characteristics among ${discovered.length} characteristic(s).`
+      );
     }
 
     this.cleanupDeviceListeners();
@@ -169,13 +301,17 @@ export class LampBluetoothClient {
     return {
       supported: true,
       status: 'connected',
-      deviceName: device.name || 'Bluetooth Lamp',
+      deviceName: deviceLabel,
       deviceId: device.id,
       detectedProtocol,
       activeServiceUuid: chosenServiceUuid,
       activeCharUuid: chosenCharUuid,
       discovered,
-      errorMessage: null,
+      errorCode: chosenChar ? null : 'NO_WRITABLE_CHAR',
+      errorMessage: chosenChar
+        ? null
+        : 'No writable GATT characteristic found on this device.',
+      diagnosticLogs: logs,
     };
   }
 
@@ -197,7 +333,6 @@ export class LampBluetoothClient {
     }
 
     const char = this.writeChar;
-    // Queue writes sequentially so GATT doesn't throw "operation already in progress"
     const payload = new Uint8Array(bytes);
     let ok = false;
     this.writeChain = this.writeChain
@@ -205,10 +340,15 @@ export class LampBluetoothClient {
       .then(async () => {
         if (!this.device?.gatt?.connected) return;
         if (char.properties.writeWithoutResponse && char.writeValueWithoutResponse) {
-          await char.writeValueWithoutResponse(payload);
-        } else {
-          await char.writeValue(payload);
+          try {
+            await char.writeValueWithoutResponse(payload);
+            ok = true;
+            return;
+          } catch {
+            // Fall back to writeValue if chip rejects writeWithoutResponse
+          }
         }
+        await char.writeValue(payload);
         ok = true;
       });
 

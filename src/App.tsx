@@ -35,6 +35,7 @@ import { hexToRgb, RgbColor } from './utils/colorMath';
 import { COPY, Language } from './utils/i18n';
 import {
   BleConnectionSnapshot,
+  classifyBluetoothError,
   isWebBluetoothSupported,
   LampBluetoothClient,
 } from './utils/webBluetooth';
@@ -133,8 +134,11 @@ export default function App() {
     activeServiceUuid: null,
     activeCharUuid: null,
     discovered: [],
+    errorCode: null,
     errorMessage: null,
+    diagnosticLogs: [],
   }));
+  const [autoTesting, setAutoTesting] = useState(false);
   const [lastPacketHex, setLastPacketHex] = useState<string | null>(() =>
     formatBytesHex(encodeColorPacket(state.protocol, state.color))
   );
@@ -232,6 +236,7 @@ export default function App() {
         activeServiceUuid: null,
         activeCharUuid: null,
         discovered: [],
+        errorCode: null,
         errorMessage: null,
       }));
       return;
@@ -242,7 +247,13 @@ export default function App() {
       return;
     }
 
-    setBleState((prev) => ({ ...prev, status: 'connecting', errorMessage: null }));
+    setBleState((prev) => ({
+      ...prev,
+      status: 'connecting',
+      errorCode: null,
+      errorMessage: null,
+      diagnosticLogs: ['Opening Bluetooth device chooser...'],
+    }));
     try {
       const snapshot = await bleClientRef.current!.connect(
         state.customServiceUuid ? [state.customServiceUuid] : [],
@@ -260,18 +271,56 @@ export default function App() {
       if (snapshot.detectedProtocol !== 'custom') {
         setState((prev) => ({ ...prev, protocol: snapshot.detectedProtocol }));
       }
+      if (snapshot.errorCode) {
+        setActiveTab('setup');
+      }
     } catch (err: unknown) {
-      const isCancelled =
-        err instanceof DOMException && err.name === 'NotFoundError';
+      const { code, rawMessage } = classifyBluetoothError(err);
+      const extraLogs =
+        typeof err === 'object' && err !== null && 'logs' in err && Array.isArray((err as { logs?: unknown }).logs)
+          ? ((err as { logs: string[] }).logs)
+          : [`Error (${code}): ${rawMessage}`];
+
       setBleState((prev) => ({
         ...prev,
         status: 'disconnected',
-        errorMessage: isCancelled
-          ? null
-          : err instanceof Error
-            ? err.message
-            : 'Connection failed',
+        errorCode: code === 'USER_CANCELLED' ? null : code,
+        errorMessage: code === 'USER_CANCELLED' ? null : rawMessage,
+        diagnosticLogs: extraLogs,
       }));
+
+      if (code !== 'USER_CANCELLED') {
+        setActiveTab('setup');
+      }
+    }
+  };
+
+  const handleAutoTestProtocols = async () => {
+    setAutoTesting(true);
+    const protocolsToTry: BleProtocolId[] = [
+      'elk_bledom',
+      'happy_lighting',
+      'jieli_ilink',
+      'magic_led',
+    ];
+    const testColors: RgbColor[] = [
+      { r: 255, g: 30, b: 30 },
+      { r: 30, g: 220, b: 90 },
+      { r: 40, g: 130, b: 255 },
+      { r: 255, g: 140, b: 40 },
+    ];
+
+    try {
+      for (let i = 0; i < protocolsToTry.length; i++) {
+        const proto = protocolsToTry[i];
+        const rgb = testColors[i];
+        setState((prev) => ({ ...prev, isOn: true, activeScene: 'solid', protocol: proto, color: rgb }));
+        dispatchPacket(encodePowerPacket(proto, true));
+        dispatchPacket(encodeColorPacket(proto, rgb));
+        await new Promise((r) => window.setTimeout(r, 450));
+      }
+    } finally {
+      setAutoTesting(false);
     }
   };
 
@@ -516,30 +565,54 @@ export default function App() {
           </div>
         </div>
 
-        {bleState.errorMessage && (
+        {(bleState.errorCode || bleState.errorMessage) && (
           <div
             role="alert"
-            className="mb-5 rounded-xl px-4 py-3 bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 flex items-center justify-between gap-4"
+            className="mb-5 rounded-xl px-4 py-3 bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 flex flex-wrap items-center justify-between gap-3"
           >
-            <span>
-              {t.bleErrorPrefix}: {bleState.errorMessage}
+            <span className="leading-relaxed">
+              {bleState.errorCode === 'GATT_CONNECT_FAILED'
+                ? t.errGattFailed
+                : bleState.errorCode === 'NO_MATCHING_SERVICES'
+                  ? t.errNoMatchingServices
+                  : bleState.errorCode === 'NO_WRITABLE_CHAR'
+                    ? t.errNoWritableChar
+                    : bleState.errorCode === 'SECURITY_BLOCKED'
+                      ? t.errSecurityBlocked
+                      : `${t.bleErrorPrefix}: ${bleState.errorMessage}`}
             </span>
-            <button
-              type="button"
-              onClick={() => setBleState((prev) => ({ ...prev, errorMessage: null }))}
-              className="underline shrink-0 cursor-pointer"
-            >
-              OK
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              {activeTab !== 'setup' && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('setup')}
+                  className="underline font-medium text-amber-300 cursor-pointer"
+                >
+                  {t.openSetupHint}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  setBleState((prev) => ({
+                    ...prev,
+                    errorCode: null,
+                    errorMessage: null,
+                  }))
+                }
+                className="underline cursor-pointer"
+              >
+                OK
+              </button>
+            </div>
           </div>
         )}
 
         {/* Balanced 2-Column Hardware Studio Split */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left Focal Anchor: Live G-Lamp Hardware Twin */}
-          <div className="lg:col-span-5 flex flex-col">
-            <div className="flex-1 flex flex-col">
-              <GLampTwin
+          <div className="lg:col-span-5 lg:sticky lg:top-20">
+            <GLampTwin
                 lang={state.lang}
                 isOn={state.isOn}
                 color={state.color}
@@ -552,10 +625,9 @@ export default function App() {
                 clock24h={state.clock24h}
                 hasActiveAlarm={state.alarms.some((a) => a.enabled)}
                 deviceName={bleState.deviceName}
-                activeProtocolLabel={activeProtocolMeta.name}
-                onTogglePower={handleTogglePower}
-              />
-            </div>
+              activeProtocolLabel={activeProtocolMeta.name}
+              onTogglePower={handleTogglePower}
+            />
           </div>
 
           {/* Right Control Deck */}
@@ -643,6 +715,7 @@ export default function App() {
                 customServiceUuid={state.customServiceUuid}
                 bleState={bleState}
                 lastPacketHex={lastPacketHex}
+                autoTesting={autoTesting}
                 onProtocolChange={(protocol) => {
                   setState((prev) => ({ ...prev, protocol }));
                   setLastPacketHex(
@@ -662,10 +735,13 @@ export default function App() {
                       ...prev,
                       activeServiceUuid: serviceUuid,
                       activeCharUuid: charUuid,
+                      errorCode: null,
+                      errorMessage: null,
                     }));
                   }
                 }}
                 onQuickTestColor={handleColorChange}
+                onAutoTestProtocols={handleAutoTestProtocols}
                 onSendRawHex={dispatchPacket}
                 onConnectClick={handleConnectBluetooth}
               />

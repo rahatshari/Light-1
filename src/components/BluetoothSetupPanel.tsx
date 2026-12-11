@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bluetooth, Send, Terminal } from 'lucide-react';
+import { Bluetooth, Send, Terminal, Wand2 } from 'lucide-react';
 import {
   BLE_PROTOCOLS,
   BleProtocolId,
@@ -15,10 +15,12 @@ interface BluetoothSetupPanelProps {
   customServiceUuid: string;
   bleState: BleConnectionSnapshot;
   lastPacketHex: string | null;
+  autoTesting: boolean;
   onProtocolChange: (protocol: BleProtocolId) => void;
   onCustomServiceChange: (uuid: string) => void;
   onSelectCharacteristic: (serviceUuid: string, charUuid: string) => void;
   onQuickTestColor: (rgb: RgbColor) => void;
+  onAutoTestProtocols: () => void;
   onSendRawHex: (bytes: Uint8Array) => void;
   onConnectClick: () => void;
 }
@@ -29,10 +31,12 @@ export const BluetoothSetupPanel: React.FC<BluetoothSetupPanelProps> = ({
   customServiceUuid,
   bleState,
   lastPacketHex,
+  autoTesting,
   onProtocolChange,
   onCustomServiceChange,
   onSelectCharacteristic,
   onQuickTestColor,
+  onAutoTestProtocols,
   onSendRawHex,
   onConnectClick,
 }) => {
@@ -69,9 +73,50 @@ export const BluetoothSetupPanel: React.FC<BluetoothSetupPanelProps> = ({
         {bleState.supported ? t.browserSupported : t.browserUnsupported}
       </div>
 
+      {/* Mobile Connection Troubleshooting Guide (Classic Audio vs BLE Light) */}
+      <div className="rounded-xl bg-[#10131A] border border-white/[0.08] p-4 space-y-2">
+        <h3 className="text-sm font-semibold text-amber-300">
+          {t.whyNotConnectTitle}
+        </h3>
+        <ul className="space-y-1.5 text-xs text-[#D1D5DB] leading-relaxed">
+          <li>{t.whyNotConnect1}</li>
+          <li>{t.whyNotConnect2}</li>
+          <li>{t.whyNotConnect3}</li>
+          <li>{t.whyNotConnect4}</li>
+        </ul>
+      </div>
+
+      {/* Live Connection Diagnostic Log */}
+      {bleState.diagnosticLogs.length > 0 && (
+        <div className="rounded-xl bg-[#0B0D12] border border-white/[0.08] p-4 space-y-2">
+          <div className="text-xs font-semibold text-[#E5E7EB]">
+            {t.diagnosticLogTitle}
+          </div>
+          <ol className="space-y-1 font-mono text-[11px] text-[#9CA3B2] leading-relaxed">
+            {bleState.diagnosticLogs.map((line, i) => (
+              <li key={i} className="break-all">
+                {i + 1}. {line}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+
       {/* BLE Chipset Protocol Selector */}
       <div className="space-y-2.5">
-        <div className="text-sm font-medium text-[#E5E7EB]">{t.protocolLabel}</div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-sm font-medium text-[#E5E7EB]">{t.protocolLabel}</div>
+          <button
+            type="button"
+            disabled={autoTesting}
+            onClick={onAutoTestProtocols}
+            className="min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/40 text-xs font-medium text-amber-200 flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+          >
+            <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>{autoTesting ? t.autoTesting : t.autoTestBtn}</span>
+          </button>
+        </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           {(Object.keys(BLE_PROTOCOLS) as BleProtocolId[]).map((id) => {
             const prof = BLE_PROTOCOLS[id];

@@ -1,0 +1,6 @@
+{
+  "name": "G-Lamp Control",
+  "description": "Smart Bluetooth LED lamp controller with RGB color wheel, dynamic lighting scenes, music sync, sleep timer, sunrise alarms, and multi-protocol Web Bluetooth BLE support.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

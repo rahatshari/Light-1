@@ -70,14 +70,6 @@ jobs:
               fs.writeFileSync(manifestPath, xml, 'utf8');
             }
           }
-
-          const varsPath = 'android/variables.gradle';
-          if (fs.existsSync(varsPath)) {
-            let vars = fs.readFileSync(varsPath, 'utf8');
-            vars = vars.replace(/compileSdkVersion\s*=\s*\d+/, 'compileSdkVersion = 36');
-            vars = vars.replace(/targetSdkVersion\s*=\s*\d+/, 'targetSdkVersion = 36');
-            fs.writeFileSync(varsPath, vars, 'utf8');
-          }
           EOF
           npx cap sync android
 

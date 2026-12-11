@@ -62,13 +62,25 @@ jobs:
           const manifestPath = 'android/app/src/main/AndroidManifest.xml';
           if (fs.existsSync(manifestPath)) {
             let xml = fs.readFileSync(manifestPath, 'utf8');
-            if (!xml.includes('android.permission.RECORD_AUDIO')) {
-              const audioPerm = '    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n';
-              if (xml.includes('</manifest>')) {
-                xml = xml.replace('</manifest>', `${audioPerm}</manifest>`);
-              }
-              fs.writeFileSync(manifestPath, xml, 'utf8');
+            if (!xml.includes('xmlns:tools=')) {
+              xml = xml.replace(
+                /<manifest\b/,
+                '<manifest xmlns:tools="http://schemas.android.com/tools"'
+              );
             }
+            const additions = [];
+            if (!xml.includes('android.permission.RECORD_AUDIO')) {
+              additions.push('    <uses-permission android:name="android.permission.RECORD_AUDIO" />');
+            }
+            if (!xml.includes('android.permission.BLUETOOTH_SCAN')) {
+              additions.push(
+                '    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" tools:targetApi="s" />'
+              );
+            }
+            if (additions.length > 0 && xml.includes('</manifest>')) {
+              xml = xml.replace('</manifest>', `${additions.join('\n')}\n</manifest>`);
+            }
+            fs.writeFileSync(manifestPath, xml, 'utf8');
           }
           EOF
           npx cap sync android

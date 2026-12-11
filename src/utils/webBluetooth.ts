@@ -11,6 +11,17 @@ import {
   detectProtocolFromServices,
   OPTIONAL_BLE_SERVICES,
 } from './bleProtocols';
+import {
+  mergeAndSortScannedDevices,
+  ScannedBleDevice,
+} from './bleScanUtils';
+
+export interface NativeBleEnvironmentStatus {
+  permissionGranted: boolean;
+  bluetoothEnabled: boolean;
+  locationEnabled: boolean;
+  errorMessage: string | null;
+}
 
 export interface DiscoveredCharacteristic {
   serviceUuid: string;
@@ -244,15 +255,190 @@ export class LampBluetoothClient {
     );
   }
 
+  private async ensureNativeInitialized(): Promise<void> {
+    if (this.nativeInitialized) return;
+    try {
+      // Android 12+ with neverForLocation manifest flag does not require GPS/Location
+      await BleClient.initialize({ androidNeverForLocation: true });
+      this.nativeInitialized = true;
+    } catch {
+      // Fallback for older Android or builds requiring location permission
+      await BleClient.initialize({ androidNeverForLocation: false });
+      this.nativeInitialized = true;
+    }
+  }
+
+  public async getNativeEnvironmentStatus(): Promise<NativeBleEnvironmentStatus> {
+    if (!Capacitor.isNativePlatform()) {
+      return {
+        permissionGranted: true,
+        bluetoothEnabled: true,
+        locationEnabled: true,
+        errorMessage: null,
+      };
+    }
+
+    try {
+      await this.ensureNativeInitialized();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err ?? 'Permission denied');
+      return {
+        permissionGranted: false,
+        bluetoothEnabled: false,
+        locationEnabled: false,
+        errorMessage: msg,
+      };
+    }
+
+    let bluetoothEnabled = true;
+    let locationEnabled = true;
+
+    try {
+      bluetoothEnabled = await BleClient.isEnabled();
+    } catch {
+      bluetoothEnabled = true;
+    }
+
+    try {
+      locationEnabled = await BleClient.isLocationEnabled();
+    } catch {
+      locationEnabled = true;
+    }
+
+    return {
+      permissionGranted: true,
+      bluetoothEnabled,
+      locationEnabled,
+      errorMessage: null,
+    };
+  }
+
+  public async requestEnableNativeBluetooth(): Promise<void> {
+    if (!Capacitor.isNativePlatform()) return;
+    await this.ensureNativeInitialized();
+    await BleClient.requestEnable();
+  }
+
+  public async openNativeLocationSettings(): Promise<void> {
+    if (!Capacitor.isNativePlatform()) return;
+    await BleClient.openLocationSettings();
+  }
+
+  public async openNativeBluetoothSettings(): Promise<void> {
+    if (!Capacitor.isNativePlatform()) return;
+    await BleClient.openBluetoothSettings();
+  }
+
+  public async openNativeAppSettings(): Promise<void> {
+    if (!Capacitor.isNativePlatform()) return;
+    await BleClient.openAppSettings();
+  }
+
+  public async getNativeKnownDevices(): Promise<ScannedBleDevice[]> {
+    if (!Capacitor.isNativePlatform()) return [];
+    await this.ensureNativeInitialized();
+
+    let results: ScannedBleDevice[] = [];
+    const now = Date.now();
+
+    try {
+      const bonded = await BleClient.getBondedDevices();
+      for (const dev of bonded) {
+        results = mergeAndSortScannedDevices(results, {
+          deviceId: dev.deviceId,
+          name: dev.name ?? null,
+          rssi: null,
+          source: 'bonded',
+          uuids: dev.uuids ?? [],
+          lastSeenAt: now,
+        });
+      }
+    } catch {
+      // Some Android versions may restrict bonded lookup if BLUETOOTH_CONNECT is missing
+    }
+
+    try {
+      const connected = await BleClient.getConnectedDevices([]);
+      for (const dev of connected) {
+        results = mergeAndSortScannedDevices(results, {
+          deviceId: dev.deviceId,
+          name: dev.name ?? null,
+          rssi: null,
+          source: 'connected',
+          uuids: dev.uuids ?? [],
+          lastSeenAt: now,
+        });
+      }
+    } catch {
+      // Optional connected list
+    }
+
+    return results;
+  }
+
+  public async startNativeScan(
+    onDeviceFound: (device: ScannedBleDevice) => void
+  ): Promise<void> {
+    if (!Capacitor.isNativePlatform()) return;
+    await this.ensureNativeInitialized();
+    try {
+      await BleClient.stopLEScan();
+    } catch {
+      // No active scan to stop
+    }
+
+    await BleClient.requestLEScan(
+      {
+        allowDuplicates: false,
+        scanMode: ScanMode.SCAN_MODE_LOW_LATENCY,
+      },
+      (result) => {
+        onDeviceFound({
+          deviceId: result.device.deviceId,
+          name: result.localName || result.device.name || null,
+          rssi: typeof result.rssi === 'number' ? result.rssi : null,
+          source: 'scan',
+          uuids: result.uuids ?? result.device.uuids ?? [],
+          lastSeenAt: Date.now(),
+        });
+      }
+    );
+  }
+
+  public async stopNativeScan(): Promise<void> {
+    if (!Capacitor.isNativePlatform()) return;
+    try {
+      await BleClient.stopLEScan();
+    } catch {
+      // Ignore if already stopped
+    }
+  }
+
+  public async connectNativeById(
+    device: { deviceId: string; name?: string | null },
+    onDisconnect?: () => void
+  ): Promise<BleConnectionSnapshot> {
+    const logs: string[] = [];
+    await this.ensureNativeInitialized();
+    await this.stopNativeScan();
+    // Brief pause after stopping BLE scan avoids Android GATT status 133 collisions
+    await delay(250);
+
+    const bleDev: BleDevice = {
+      deviceId: device.deviceId,
+      name: device.name ?? undefined,
+    };
+    this.lastNativeDevice = bleDev;
+    logs.push(`Selected device from in-app scanner: "${bleDev.name || bleDev.deviceId}"`);
+    return this.connectToNativeDevice(bleDev, logs, onDisconnect);
+  }
+
   private async connectNative(
     onDisconnect?: () => void
   ): Promise<BleConnectionSnapshot> {
     const logs: string[] = [];
-    if (!this.nativeInitialized) {
-      logs.push('Initializing native Android Bluetooth LE...');
-      await BleClient.initialize({ androidNeverForLocation: false });
-      this.nativeInitialized = true;
-    }
+    logs.push('Initializing native Android Bluetooth LE...');
+    await this.ensureNativeInitialized();
 
     try {
       const enabled = await BleClient.isEnabled();

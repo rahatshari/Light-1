@@ -18,6 +18,7 @@ import { ScenesPanel } from './components/ScenesPanel';
 import { MusicPaletteId, MusicSyncPanel } from './components/MusicSyncPanel';
 import { LampAlarm, SchedulePanel } from './components/SchedulePanel';
 import { BluetoothSetupPanel } from './components/BluetoothSetupPanel';
+import { BluetoothScannerModal } from './components/BluetoothScannerModal';
 import {
   BLE_PROTOCOLS,
   BleProtocolId,
@@ -31,11 +32,13 @@ import {
   LightingScene,
   SceneId,
 } from './utils/bleProtocols';
+import { ScannedBleDevice } from './utils/bleScanUtils';
 import { hexToRgb, RgbColor } from './utils/colorMath';
 import { COPY, Language } from './utils/i18n';
 import {
   BleConnectionSnapshot,
   classifyBluetoothError,
+  isNativeBluetoothPlatform,
   isWebBluetoothSupported,
   LampBluetoothClient,
 } from './utils/webBluetooth';
@@ -140,6 +143,8 @@ export default function App() {
     diagnosticLogs: [],
   }));
   const [autoTesting, setAutoTesting] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [connectingDeviceId, setConnectingDeviceId] = useState<string | null>(null);
   const [lastPacketHex, setLastPacketHex] = useState<string | null>(() =>
     formatBytesHex(encodeColorPacket(state.protocol, state.color))
   );
@@ -225,24 +230,8 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [state.alarms, state.protocol, dispatchPacket]);
 
-  // Connect or Disconnect Web Bluetooth
-  const handleConnectBluetooth = async () => {
-    if (bleState.status === 'connected') {
-      bleClientRef.current?.disconnect();
-      setBleState((prev) => ({
-        ...prev,
-        status: 'disconnected',
-        deviceName: null,
-        deviceId: null,
-        activeServiceUuid: null,
-        activeCharUuid: null,
-        discovered: [],
-        errorCode: null,
-        errorMessage: null,
-      }));
-      return;
-    }
-
+  // Direct Web Bluetooth picker (must be triggered directly from user click gesture)
+  const startWebBluetoothConnect = async () => {
     if (!bleState.supported) {
       setActiveTab('setup');
       return;
@@ -300,6 +289,91 @@ export default function App() {
         setActiveTab('setup');
       }
     }
+  };
+
+  // Connect to a device selected from the in-app Android native Bluetooth scanner modal
+  const handleSelectNativeDevice = async (device: ScannedBleDevice) => {
+    setConnectingDeviceId(device.deviceId);
+    setBleState((prev) => ({
+      ...prev,
+      status: 'connecting',
+      errorCode: null,
+      errorMessage: null,
+      diagnosticLogs: [
+        `Connecting to "${device.name ?? device.deviceId}" (${device.source})...`,
+      ],
+    }));
+
+    try {
+      const snapshot = await bleClientRef.current!.connectNativeById(
+        { deviceId: device.deviceId, name: device.name },
+        () => {
+          setBleState((prev) => ({
+            ...prev,
+            status: 'disconnected',
+            deviceName: null,
+            activeServiceUuid: null,
+            activeCharUuid: null,
+          }));
+        }
+      );
+      setBleState(snapshot);
+      setScannerOpen(false);
+      if (snapshot.detectedProtocol !== 'custom') {
+        setState((prev) => ({ ...prev, protocol: snapshot.detectedProtocol }));
+      }
+      if (snapshot.errorCode) {
+        setActiveTab('setup');
+      }
+    } catch (err: unknown) {
+      const { code, rawMessage } = classifyBluetoothError(err);
+      const extraLogs =
+        typeof err === 'object' && err !== null && 'logs' in err && Array.isArray((err as { logs?: unknown }).logs)
+          ? ((err as { logs: string[] }).logs)
+          : [`Error (${code}): ${rawMessage}`];
+
+      setBleState((prev) => ({
+        ...prev,
+        status: 'disconnected',
+        deviceName: device.name ?? device.deviceId,
+        canQuickReconnect: bleClientRef.current?.hasLastDevice() ?? false,
+        errorCode: code === 'USER_CANCELLED' ? null : code,
+        errorMessage: code === 'USER_CANCELLED' ? null : rawMessage,
+        diagnosticLogs: extraLogs,
+      }));
+      setScannerOpen(false);
+      if (code !== 'USER_CANCELLED') {
+        setActiveTab('setup');
+      }
+    } finally {
+      setConnectingDeviceId(null);
+    }
+  };
+
+  // Connect or Disconnect Bluetooth (opens in-app scanner modal on Android & Web)
+  const handleConnectBluetooth = async () => {
+    if (bleState.status === 'connected') {
+      bleClientRef.current?.disconnect();
+      setBleState((prev) => ({
+        ...prev,
+        status: 'disconnected',
+        deviceName: null,
+        deviceId: null,
+        activeServiceUuid: null,
+        activeCharUuid: null,
+        discovered: [],
+        errorCode: null,
+        errorMessage: null,
+      }));
+      return;
+    }
+
+    if (isNativeBluetoothPlatform()) {
+      setScannerOpen(true);
+      return;
+    }
+
+    setScannerOpen(true);
   };
 
   const handleRetryBluetooth = async () => {
@@ -836,6 +910,19 @@ export default function App() {
           );
         })}
       </nav>
+      {/* In-App Native Android & Web Bluetooth Device Scanner Modal */}
+      <BluetoothScannerModal
+        open={scannerOpen}
+        lang={state.lang}
+        bleSupported={bleState.supported}
+        bleClient={bleClientRef.current}
+        connectingDeviceId={connectingDeviceId}
+        onClose={() => {
+          if (!connectingDeviceId) setScannerOpen(false);
+        }}
+        onSelectNativeDevice={handleSelectNativeDevice}
+        onOpenWebPicker={startWebBluetoothConnect}
+      />
     </div>
   );
 }

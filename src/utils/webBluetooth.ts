@@ -28,6 +28,7 @@ export interface BleConnectionSnapshot {
   status: 'disconnected' | 'connecting' | 'connected';
   deviceName: string | null;
   deviceId: string | null;
+  canQuickReconnect: boolean;
   detectedProtocol: BleProtocolId;
   activeServiceUuid: string | null;
   activeCharUuid: string | null;
@@ -46,7 +47,9 @@ interface WebBleCharacteristic {
     notify: boolean;
   };
   writeValue(value: BufferSource): Promise<void>;
+  writeValueWithResponse?(value: BufferSource): Promise<void>;
   writeValueWithoutResponse?(value: BufferSource): Promise<void>;
+  startNotifications?(): Promise<WebBleCharacteristic>;
 }
 
 interface WebBleService {
@@ -59,6 +62,7 @@ interface WebBleServer {
   connect(): Promise<WebBleServer>;
   disconnect(): void;
   getPrimaryServices(): Promise<WebBleService[]>;
+  getPrimaryService(service: string): Promise<WebBleService>;
 }
 
 interface WebBleDevice {
@@ -110,7 +114,8 @@ export function classifyBluetoothError(err: unknown): {
     name === 'NetworkError' ||
     lower.includes('gatt') ||
     lower.includes('connect') ||
-    lower.includes('disconnected')
+    lower.includes('disconnected') ||
+    lower.includes('timeout')
   ) {
     return { code: 'GATT_CONNECT_FAILED', rawMessage: msg };
   }
@@ -121,13 +126,32 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer = 0;
+  return Promise.race([
+    promise.finally(() => window.clearTimeout(timer)),
+    new Promise<T>((_, reject) => {
+      timer = window.setTimeout(
+        () => reject(new Error(`${label} timed out after ${ms}ms`)),
+        ms
+      );
+    }),
+  ]);
+}
+
 export class LampBluetoothClient {
   private device: WebBleDevice | null = null;
+  private lastSelectedDevice: WebBleDevice | null = null;
+  private lastServicesList: string[] = OPTIONAL_BLE_SERVICES;
   private writeChar: WebBleCharacteristic | null = null;
   private charMap = new Map<string, WebBleCharacteristic>();
   private writeChain: Promise<void> = Promise.resolve();
   private onDisconnectCallback: (() => void) | null = null;
   private boundDisconnectHandler: (() => void) | null = null;
+
+  public hasLastDevice(): boolean {
+    return Boolean(this.lastSelectedDevice);
+  }
 
   public async connect(
     customServices: string[] = [],
@@ -146,6 +170,7 @@ export class LampBluetoothClient {
         ...customServices.map((s) => s.trim().toLowerCase()).filter(Boolean),
       ])
     );
+    this.lastServicesList = services;
 
     logs.push(`Opening BLE device chooser (${services.length} lamp services enabled)...`);
     const device = await nav.bluetooth.requestDevice({
@@ -153,24 +178,55 @@ export class LampBluetoothClient {
       optionalServices: services,
     });
 
+    this.lastSelectedDevice = device;
+    return this.connectToDevice(device, services, logs, onDisconnect);
+  }
+
+  public async reconnectLastDevice(
+    onDisconnect?: () => void
+  ): Promise<BleConnectionSnapshot> {
+    if (!this.lastSelectedDevice) {
+      throw new Error('NO_PREVIOUS_DEVICE');
+    }
+    const logs = [
+      `Retrying direct GATT connection to "${this.lastSelectedDevice.name || 'Unnamed BLE Device'}"...`,
+    ];
+    return this.connectToDevice(
+      this.lastSelectedDevice,
+      this.lastServicesList,
+      logs,
+      onDisconnect
+    );
+  }
+
+  private async connectToDevice(
+    device: WebBleDevice,
+    services: string[],
+    logs: string[],
+    onDisconnect?: () => void
+  ): Promise<BleConnectionSnapshot> {
     const deviceLabel = device.name || 'Unnamed BLE Device';
-    logs.push(`Selected device: "${deviceLabel}"`);
+    logs.push(`Target device: "${deviceLabel}"`);
 
     if (!device.gatt) {
-      logs.push('Device does not expose a BLE GATT server (Classic Bluetooth only).');
+      logs.push('Device has no BLE GATT server (Bluetooth Classic Audio only).');
       throw Object.assign(new Error('GATT Server unavailable on this device'), {
         logs,
         deviceName: deviceLabel,
       });
     }
 
-    // Retry GATT connect up to 3 times (Android Chrome frequently drops attempt #1)
+    // Reset any stale Android GATT socket before connecting, then retry up to 3 times
     let server: WebBleServer | null = null;
     let lastConnectError: unknown = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
+        if (device.gatt.connected) {
+          device.gatt.disconnect();
+          await delay(250);
+        }
         logs.push(`Connecting GATT server (attempt ${attempt}/3)...`);
-        server = await device.gatt.connect();
+        server = await withTimeout(device.gatt.connect(), 8000, 'GATT connect');
         if (server.connected) {
           logs.push('GATT connection established.');
           break;
@@ -179,8 +235,13 @@ export class LampBluetoothClient {
         lastConnectError = err;
         const msg = err instanceof Error ? err.message : String(err);
         logs.push(`Attempt ${attempt} failed: ${msg}`);
+        try {
+          device.gatt.disconnect();
+        } catch {
+          // Ignore disconnect cleanup errors
+        }
         if (attempt < 3) {
-          await delay(450);
+          await delay(550);
         }
       }
     }
@@ -194,18 +255,40 @@ export class LampBluetoothClient {
       );
     }
 
-    // Brief settle delay before service discovery for cheap BLE lamp chips
-    await delay(250);
+    // Settle pause so low-power BLE chips finish exchanging MTU/connection parameters
+    await delay(350);
 
     let primaryServices: WebBleService[] = [];
     try {
       logs.push('Discovering primary GATT services...');
-      primaryServices = await server.getPrimaryServices();
-      logs.push(`Discovered ${primaryServices.length} accessible service(s).`);
+      primaryServices = await withTimeout(
+        server.getPrimaryServices(),
+        6000,
+        'getPrimaryServices'
+      );
+      logs.push(`getPrimaryServices() returned ${primaryServices.length} service(s).`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      logs.push(`Service discovery failed: ${msg}`);
-      // Keep GATT connected snapshot with clear diagnostic error instead of throwing raw crash
+      logs.push(`Full service scan failed (${msg}); probing known LED UUIDs individually...`);
+    }
+
+    // Fallback: probe high-priority lamp UUIDs directly when bulk discovery returns 0
+    if (primaryServices.length === 0) {
+      const priorityUuids = services.slice(0, 26);
+      for (const uuid of priorityUuids) {
+        if (!server.connected) break;
+        try {
+          const svc = await server.getPrimaryService(uuid);
+          primaryServices.push(svc);
+          logs.push(`Direct probe matched service: ${svc.uuid}`);
+        } catch {
+          // Service not present on device
+        }
+      }
+    }
+
+    if (primaryServices.length === 0) {
+      logs.push('No accessible BLE LED services found on this device.');
       this.cleanupDeviceListeners();
       this.device = device;
       this.writeChar = null;
@@ -215,12 +298,13 @@ export class LampBluetoothClient {
         status: 'connected',
         deviceName: deviceLabel,
         deviceId: device.id,
+        canQuickReconnect: true,
         detectedProtocol: 'custom',
         activeServiceUuid: null,
         activeCharUuid: null,
         discovered: [],
         errorCode: 'NO_MATCHING_SERVICES',
-        errorMessage: msg,
+        errorMessage: 'No known LED service UUIDs exposed on this GATT server.',
         diagnosticLogs: logs,
       };
     }
@@ -228,6 +312,7 @@ export class LampBluetoothClient {
     this.charMap.clear();
     const discovered: DiscoveredCharacteristic[] = [];
     const serviceUuids: string[] = [];
+    const notifyChars: WebBleCharacteristic[] = [];
 
     for (const service of primaryServices) {
       serviceUuids.push(service.uuid);
@@ -246,9 +331,22 @@ export class LampBluetoothClient {
             `${service.uuid.toLowerCase()}::${char.uuid.toLowerCase()}`,
             char
           );
+          if (entry.canNotify) {
+            notifyChars.push(char);
+          }
         }
       } catch {
         logs.push(`Skipped restricted service ${service.uuid}`);
+      }
+    }
+
+    // Subscribe to first notify characteristic (required by some JieLi/Beken/SmartLight chips)
+    if (notifyChars.length > 0 && notifyChars[0].startNotifications) {
+      try {
+        await notifyChars[0].startNotifications();
+        logs.push(`Enabled notifications on ${notifyChars[0].uuid}`);
+      } catch {
+        // Optional handshake; safe to ignore if chip rejects CCCD write
       }
     }
 
@@ -279,9 +377,7 @@ export class LampBluetoothClient {
     }
 
     if (chosenChar) {
-      logs.push(
-        `Matched protocol: ${preferred.name} (Write char: ${chosenCharUuid}).`
-      );
+      logs.push(`Matched protocol: ${preferred.name} (Write char: ${chosenCharUuid}).`);
     } else {
       logs.push(
         `Connected, but found 0 writable LED characteristics among ${discovered.length} characteristic(s).`
@@ -303,6 +399,7 @@ export class LampBluetoothClient {
       status: 'connected',
       deviceName: deviceLabel,
       deviceId: device.id,
+      canQuickReconnect: true,
       detectedProtocol,
       activeServiceUuid: chosenServiceUuid,
       activeCharUuid: chosenCharUuid,
@@ -345,7 +442,16 @@ export class LampBluetoothClient {
             ok = true;
             return;
           } catch {
-            // Fall back to writeValue if chip rejects writeWithoutResponse
+            // Fall back to writeWithResponse / writeValue
+          }
+        }
+        if (char.writeValueWithResponse) {
+          try {
+            await char.writeValueWithResponse(payload);
+            ok = true;
+            return;
+          } catch {
+            // Fall back to legacy writeValue
           }
         }
         await char.writeValue(payload);

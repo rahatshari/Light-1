@@ -130,6 +130,7 @@ export default function App() {
     status: 'disconnected',
     deviceName: null,
     deviceId: null,
+    canQuickReconnect: false,
     detectedProtocol: state.protocol,
     activeServiceUuid: null,
     activeCharUuid: null,
@@ -280,10 +281,16 @@ export default function App() {
         typeof err === 'object' && err !== null && 'logs' in err && Array.isArray((err as { logs?: unknown }).logs)
           ? ((err as { logs: string[] }).logs)
           : [`Error (${code}): ${rawMessage}`];
+      const failedName =
+        typeof err === 'object' && err !== null && 'deviceName' in err && typeof (err as { deviceName?: unknown }).deviceName === 'string'
+          ? (err as { deviceName: string }).deviceName
+          : null;
 
       setBleState((prev) => ({
         ...prev,
         status: 'disconnected',
+        deviceName: failedName ?? prev.deviceName,
+        canQuickReconnect: bleClientRef.current?.hasLastDevice() ?? false,
         errorCode: code === 'USER_CANCELLED' ? null : code,
         errorMessage: code === 'USER_CANCELLED' ? null : rawMessage,
         diagnosticLogs: extraLogs,
@@ -292,6 +299,50 @@ export default function App() {
       if (code !== 'USER_CANCELLED') {
         setActiveTab('setup');
       }
+    }
+  };
+
+  const handleRetryBluetooth = async () => {
+    if (!bleClientRef.current?.hasLastDevice()) {
+      await handleConnectBluetooth();
+      return;
+    }
+
+    setBleState((prev) => ({
+      ...prev,
+      status: 'connecting',
+      errorCode: null,
+      errorMessage: null,
+      diagnosticLogs: [...prev.diagnosticLogs, 'Retrying direct GATT reconnect...'],
+    }));
+
+    try {
+      const snapshot = await bleClientRef.current.reconnectLastDevice(() => {
+        setBleState((prev) => ({
+          ...prev,
+          status: 'disconnected',
+          activeServiceUuid: null,
+          activeCharUuid: null,
+        }));
+      });
+      setBleState(snapshot);
+      if (snapshot.detectedProtocol !== 'custom') {
+        setState((prev) => ({ ...prev, protocol: snapshot.detectedProtocol }));
+      }
+    } catch (err: unknown) {
+      const { code, rawMessage } = classifyBluetoothError(err);
+      const extraLogs =
+        typeof err === 'object' && err !== null && 'logs' in err && Array.isArray((err as { logs?: unknown }).logs)
+          ? ((err as { logs: string[] }).logs)
+          : [`Retry error (${code}): ${rawMessage}`];
+
+      setBleState((prev) => ({
+        ...prev,
+        status: 'disconnected',
+        errorCode: code === 'USER_CANCELLED' ? null : code,
+        errorMessage: code === 'USER_CANCELLED' ? null : rawMessage,
+        diagnosticLogs: extraLogs,
+      }));
     }
   };
 
@@ -582,6 +633,15 @@ export default function App() {
                       : `${t.bleErrorPrefix}: ${bleState.errorMessage}`}
             </span>
             <div className="flex items-center gap-3 shrink-0">
+              {bleState.canQuickReconnect && (
+                <button
+                  type="button"
+                  onClick={handleRetryBluetooth}
+                  className="px-3 py-1.5 rounded-lg bg-amber-400 text-[#0E1014] font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  {t.retryDirect}
+                </button>
+              )}
               {activeTab !== 'setup' && (
                 <button
                   type="button"

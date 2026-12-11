@@ -1,3 +1,10 @@
+import { Capacitor } from '@capacitor/core';
+import {
+  BleClient,
+  BleDevice,
+  BleService,
+  ScanMode,
+} from '@capacitor-community/bluetooth-le';
 import {
   BLE_PROTOCOLS,
   BleProtocolId,
@@ -82,7 +89,12 @@ interface NavigatorWithBluetooth extends Navigator {
   };
 }
 
+export function isNativeBluetoothPlatform(): boolean {
+  return Capacitor.isNativePlatform();
+}
+
 export function isWebBluetoothSupported(): boolean {
+  if (Capacitor.isNativePlatform()) return true;
   if (typeof navigator === 'undefined') return false;
   return Boolean((navigator as NavigatorWithBluetooth).bluetooth);
 }
@@ -98,7 +110,11 @@ export function classifyBluetoothError(err: unknown): {
   const msg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
   const lower = msg.toLowerCase();
 
-  if (name === 'NotFoundError' && lower.includes('cancel')) {
+  if (
+    (name === 'NotFoundError' && lower.includes('cancel')) ||
+    lower.includes('cancel') ||
+    lower.includes('no device selected')
+  ) {
     return { code: 'USER_CANCELLED', rawMessage: msg };
   }
   if (name === 'NotFoundError' && lower.includes('no services')) {
@@ -107,7 +123,14 @@ export function classifyBluetoothError(err: unknown): {
   if (name === 'NotFoundError') {
     return { code: 'USER_CANCELLED', rawMessage: msg };
   }
-  if (name === 'SecurityError' || name === 'NotAllowedError') {
+  if (
+    name === 'SecurityError' ||
+    name === 'NotAllowedError' ||
+    lower.includes('permission') ||
+    lower.includes('denied') ||
+    lower.includes('bluetooth is not enabled') ||
+    lower.includes('location')
+  ) {
     return { code: 'SECURITY_BLOCKED', rawMessage: msg };
   }
   if (
@@ -149,14 +172,26 @@ export class LampBluetoothClient {
   private onDisconnectCallback: (() => void) | null = null;
   private boundDisconnectHandler: (() => void) | null = null;
 
+  // Native Capacitor Android/iOS BLE state
+  private nativeInitialized = false;
+  private nativeDevice: BleDevice | null = null;
+  private lastNativeDevice: BleDevice | null = null;
+  private nativeConnected = false;
+  private nativeActiveChar: DiscoveredCharacteristic | null = null;
+  private nativeCharMap = new Map<string, DiscoveredCharacteristic>();
+
   public hasLastDevice(): boolean {
-    return Boolean(this.lastSelectedDevice);
+    return Boolean(this.lastSelectedDevice || this.lastNativeDevice);
   }
 
   public async connect(
     customServices: string[] = [],
     onDisconnect?: () => void
   ): Promise<BleConnectionSnapshot> {
+    if (Capacitor.isNativePlatform()) {
+      return this.connectNative(onDisconnect);
+    }
+
     const logs: string[] = [];
     const nav = navigator as NavigatorWithBluetooth;
     if (!nav.bluetooth) {
@@ -185,6 +220,16 @@ export class LampBluetoothClient {
   public async reconnectLastDevice(
     onDisconnect?: () => void
   ): Promise<BleConnectionSnapshot> {
+    if (Capacitor.isNativePlatform()) {
+      if (!this.lastNativeDevice) {
+        throw new Error('NO_PREVIOUS_DEVICE');
+      }
+      const logs = [
+        `Retrying native Android BLE connection to "${this.lastNativeDevice.name || this.lastNativeDevice.deviceId}"...`,
+      ];
+      return this.connectToNativeDevice(this.lastNativeDevice, logs, onDisconnect);
+    }
+
     if (!this.lastSelectedDevice) {
       throw new Error('NO_PREVIOUS_DEVICE');
     }
@@ -197,6 +242,204 @@ export class LampBluetoothClient {
       logs,
       onDisconnect
     );
+  }
+
+  private async connectNative(
+    onDisconnect?: () => void
+  ): Promise<BleConnectionSnapshot> {
+    const logs: string[] = [];
+    if (!this.nativeInitialized) {
+      logs.push('Initializing native Android Bluetooth LE...');
+      await BleClient.initialize({ androidNeverForLocation: false });
+      this.nativeInitialized = true;
+    }
+
+    try {
+      const enabled = await BleClient.isEnabled();
+      if (!enabled) {
+        logs.push('Bluetooth is off; requesting system Bluetooth enable...');
+        await BleClient.requestEnable();
+      }
+    } catch {
+      // Ignore if platform does not support programmatic enable prompt
+    }
+
+    try {
+      await BleClient.setDisplayStrings({
+        scanning: 'G-Lamp BLE খুঁজছে...',
+        cancel: 'বাতিল',
+        availableDevices: 'কাছাকাছি BLE ডিভাইস',
+        noDeviceFound: 'কোনো BLE ডিভাইস পাওয়া যায়নি',
+      });
+    } catch {
+      // Optional display string customization
+    }
+
+    logs.push('Opening native Android BLE device picker...');
+    const device = await BleClient.requestDevice({
+      allowDuplicates: false,
+      scanMode: ScanMode.SCAN_MODE_LOW_LATENCY,
+    });
+
+    this.lastNativeDevice = device;
+    return this.connectToNativeDevice(device, logs, onDisconnect);
+  }
+
+  private async connectToNativeDevice(
+    device: BleDevice,
+    logs: string[],
+    onDisconnect?: () => void
+  ): Promise<BleConnectionSnapshot> {
+    const deviceLabel = device.name || device.deviceId || 'BLE Lamp';
+    logs.push(`Target native BLE device: "${deviceLabel}" (${device.deviceId})`);
+
+    // Ensure clean GATT state before connecting
+    if (this.nativeDevice && this.nativeDevice.deviceId !== device.deviceId) {
+      try {
+        await BleClient.disconnect(this.nativeDevice.deviceId);
+      } catch {
+        // Ignore stale disconnect error
+      }
+    }
+
+    let connected = false;
+    let lastConnectError: unknown = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        try {
+          await BleClient.disconnect(device.deviceId);
+          await delay(200);
+        } catch {
+          // Device not previously connected
+        }
+        logs.push(`Connecting native GATT (attempt ${attempt}/3)...`);
+        await BleClient.connect(
+          device.deviceId,
+          () => {
+            this.nativeConnected = false;
+            this.nativeActiveChar = null;
+            this.onDisconnectCallback?.();
+          },
+          { timeout: 10000 }
+        );
+        connected = true;
+        logs.push('Native Android GATT connection established.');
+        break;
+      } catch (err) {
+        lastConnectError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        logs.push(`Attempt ${attempt} failed: ${msg}`);
+        if (attempt < 3) {
+          await delay(550);
+        }
+      }
+    }
+
+    if (!connected) {
+      throw Object.assign(
+        lastConnectError instanceof Error
+          ? lastConnectError
+          : new Error('Native GATT connection failed after 3 attempts'),
+        { logs, deviceName: deviceLabel }
+      );
+    }
+
+    await delay(350);
+
+    logs.push('Discovering all native GATT services...');
+    const nativeServices: BleService[] = await withTimeout(
+      BleClient.getServices(device.deviceId),
+      8000,
+      'getServices'
+    );
+    logs.push(`Discovered ${nativeServices.length} GATT service(s).`);
+
+    this.nativeCharMap.clear();
+    const discovered: DiscoveredCharacteristic[] = [];
+    const serviceUuids: string[] = [];
+    let firstNotify: DiscoveredCharacteristic | null = null;
+
+    for (const service of nativeServices) {
+      serviceUuids.push(service.uuid);
+      for (const char of service.characteristics) {
+        const entry: DiscoveredCharacteristic = {
+          serviceUuid: service.uuid,
+          characteristicUuid: char.uuid,
+          canWrite: Boolean(char.properties.write),
+          canWriteWithoutResponse: Boolean(char.properties.writeWithoutResponse),
+          canNotify: Boolean(char.properties.notify),
+        };
+        discovered.push(entry);
+        this.nativeCharMap.set(
+          `${service.uuid.toLowerCase()}::${char.uuid.toLowerCase()}`,
+          entry
+        );
+        if (entry.canNotify && !firstNotify) {
+          firstNotify = entry;
+        }
+      }
+    }
+
+    if (firstNotify) {
+      try {
+        await BleClient.startNotifications(
+          device.deviceId,
+          firstNotify.serviceUuid,
+          firstNotify.characteristicUuid,
+          () => undefined
+        );
+        logs.push(`Enabled notifications on ${firstNotify.characteristicUuid}`);
+      } catch {
+        // Optional handshake; safe to continue
+      }
+    }
+
+    const detectedProtocol = detectProtocolFromServices(serviceUuids);
+    const preferred = BLE_PROTOCOLS[detectedProtocol];
+    const exactKey = `${preferred.serviceUuid.toLowerCase()}::${preferred.writeCharUuid.toLowerCase()}`;
+    let chosenEntry: DiscoveredCharacteristic | null =
+      this.nativeCharMap.get(exactKey) ?? null;
+
+    if (!chosenEntry) {
+      chosenEntry =
+        discovered.find((d) => d.canWriteWithoutResponse || d.canWrite) ?? null;
+    }
+
+    if (chosenEntry) {
+      logs.push(
+        `Matched protocol: ${preferred.name} (Write char: ${chosenEntry.characteristicUuid}).`
+      );
+    } else {
+      logs.push(
+        `Connected, but found 0 writable LED characteristics among ${discovered.length} characteristic(s).`
+      );
+    }
+
+    this.nativeDevice = device;
+    this.nativeConnected = true;
+    this.nativeActiveChar = chosenEntry;
+    this.onDisconnectCallback = onDisconnect ?? null;
+
+    return {
+      supported: true,
+      status: 'connected',
+      deviceName: deviceLabel,
+      deviceId: device.deviceId,
+      canQuickReconnect: true,
+      detectedProtocol,
+      activeServiceUuid: chosenEntry?.serviceUuid ?? null,
+      activeCharUuid: chosenEntry?.characteristicUuid ?? null,
+      discovered,
+      errorCode: chosenEntry
+        ? null
+        : discovered.length === 0
+          ? 'NO_MATCHING_SERVICES'
+          : 'NO_WRITABLE_CHAR',
+      errorMessage: chosenEntry
+        ? null
+        : 'No writable GATT characteristic found on this device.',
+      diagnosticLogs: logs,
+    };
   }
 
   private async connectToDevice(
@@ -414,6 +657,12 @@ export class LampBluetoothClient {
 
   public selectCharacteristic(serviceUuid: string, characteristicUuid: string): boolean {
     const key = `${serviceUuid.toLowerCase()}::${characteristicUuid.toLowerCase()}`;
+    if (Capacitor.isNativePlatform()) {
+      const entry = this.nativeCharMap.get(key);
+      if (!entry) return false;
+      this.nativeActiveChar = entry;
+      return true;
+    }
     const char = this.charMap.get(key);
     if (!char) return false;
     this.writeChar = char;
@@ -421,10 +670,54 @@ export class LampBluetoothClient {
   }
 
   public isConnected(): boolean {
+    if (Capacitor.isNativePlatform()) {
+      return Boolean(this.nativeDevice && this.nativeConnected && this.nativeActiveChar);
+    }
     return Boolean(this.device?.gatt?.connected && this.writeChar);
   }
 
   public async sendPacket(bytes: Uint8Array): Promise<boolean> {
+    if (Capacitor.isNativePlatform()) {
+      if (!this.nativeDevice || !this.nativeConnected || !this.nativeActiveChar) {
+        return false;
+      }
+      const deviceId = this.nativeDevice.deviceId;
+      const target = this.nativeActiveChar;
+      const payload = new Uint8Array(bytes);
+      const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+      let ok = false;
+
+      this.writeChain = this.writeChain
+        .catch(() => undefined)
+        .then(async () => {
+          if (!this.nativeConnected || !this.nativeDevice) return;
+          if (target.canWriteWithoutResponse) {
+            try {
+              await BleClient.writeWithoutResponse(
+                deviceId,
+                target.serviceUuid,
+                target.characteristicUuid,
+                view
+              );
+              ok = true;
+              return;
+            } catch {
+              // Fall back to write with response
+            }
+          }
+          await BleClient.write(
+            deviceId,
+            target.serviceUuid,
+            target.characteristicUuid,
+            view
+          );
+          ok = true;
+        });
+
+      await this.writeChain;
+      return ok;
+    }
+
     if (!this.writeChar || !this.device?.gatt?.connected) {
       return false;
     }
@@ -463,6 +756,18 @@ export class LampBluetoothClient {
   }
 
   public disconnect(): void {
+    if (Capacitor.isNativePlatform()) {
+      const id = this.nativeDevice?.deviceId;
+      this.nativeConnected = false;
+      this.nativeDevice = null;
+      this.nativeActiveChar = null;
+      this.nativeCharMap.clear();
+      if (id) {
+        BleClient.disconnect(id).catch(() => undefined);
+      }
+      return;
+    }
+
     this.cleanupDeviceListeners();
     if (this.device?.gatt?.connected) {
       this.device.gatt.disconnect();

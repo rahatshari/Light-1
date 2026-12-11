@@ -1,0 +1,18 @@
+{
+  "appId": "com.glamp.control",
+  "appName": "G-Lamp Control",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": true
+  },
+  "plugins": {
+    "BluetoothLe": {
+      "displayStrings": {
+        "scanning": "G-Lamp BLE খুঁজছে...",
+        "cancel": "বাতিল",
+        "availableDevices": "কাছাকাছি BLE ডিভাইস",
+        "noDeviceFound": "কোনো BLE ডিভাইস পাওয়া যায়নি"
+      }
+    }
+  }
+}

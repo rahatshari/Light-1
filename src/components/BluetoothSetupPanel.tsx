@@ -5,7 +5,10 @@ import {
   BleProtocolId,
   parseHexCommand,
 } from '../utils/bleProtocols';
-import { BleConnectionSnapshot } from '../utils/webBluetooth';
+import {
+  BleConnectionSnapshot,
+  isNativeBluetoothPlatform,
+} from '../utils/webBluetooth';
 import { COPY, Language } from '../utils/i18n';
 import { RgbColor } from '../utils/colorMath';
 
@@ -70,7 +73,11 @@ export const BluetoothSetupPanel: React.FC<BluetoothSetupPanelProps> = ({
             : 'bg-amber-500/10 border-amber-400/35 text-amber-200'
         }`}
       >
-        {bleState.supported ? t.browserSupported : t.browserUnsupported}
+        {bleState.supported
+          ? isNativeBluetoothPlatform()
+            ? t.nativeAndroidSupported
+            : t.browserSupported
+          : t.browserUnsupported}
       </div>
 
       {/* Mobile Connection Troubleshooting Guide (Classic Audio vs BLE Light) */}

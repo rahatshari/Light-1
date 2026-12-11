@@ -72,6 +72,8 @@ export const COPY = {
     setupTitle: 'ব্লুটুথ প্রোটোকল ও সংযোগ',
     setupDesc: 'আপনার G-ল্যাম্পের চিপসেট অনুযায়ী প্রোটোকল বাছাই করুন বা কাস্টম হেক্স কমান্ড পরীক্ষা করুন।',
     browserSupported: 'এই ব্রাউজারে Web Bluetooth সাপোর্ট আছে।',
+    nativeAndroidSupported:
+      'নেটিভ Android Bluetooth BLE সক্রিয় আছে — সরাসরি আপনার G-ল্যাম্পের সাথে কানেক্ট করা যাবে।',
     browserUnsupported:
       'এই ব্রাউজারে সরাসরি Web Bluetooth সাপোর্ট নেই। বাস্তব ডিভাইস কানেক্ট করতে Android/Desktop-এ Google Chrome বা Edge ব্যবহার করুন (iPhone-এ Bluefy ব্রাউজার)।',
     protocolLabel: 'BLE চিপসেট প্রোটোকল',
@@ -179,6 +181,8 @@ export const COPY = {
     setupTitle: 'Bluetooth Protocol & Pairing',
     setupDesc: 'Select your G-Lamp BLE chipset profile, inspect GATT services, or send test hex packets.',
     browserSupported: 'Web Bluetooth API is available in this browser.',
+    nativeAndroidSupported:
+      'Native Android Bluetooth BLE is active — ready to connect directly to your G-Lamp.',
     browserUnsupported:
       'Web Bluetooth is not supported in this browser. Use Google Chrome or Edge on Android/Desktop (or Bluefy on iOS) to pair your physical lamp.',
     protocolLabel: 'BLE Chipset Protocol',

@@ -1,0 +1,84 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: ['main', 'master']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install app dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Install matching Capacitor CLI & Android platform
+        run: |
+          CAP_VER=$(node -p "require('./node_modules/@capacitor/core/package.json').version")
+          echo "Using @capacitor/core version: $CAP_VER"
+          npm install --no-save --legacy-peer-deps "@capacitor/cli@$CAP_VER" "@capacitor/android@$CAP_VER"
+
+      - name: Build web bundle
+        run: npm run build
+
+      - name: Generate and configure Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          node -e "
+            const fs = require('fs');
+            const manifestPath = 'android/app/src/main/AndroidManifest.xml';
+            let xml = fs.readFileSync(manifestPath, 'utf8');
+            if (!xml.includes('android.permission.RECORD_AUDIO')) {
+              xml = xml.replace(
+                '<uses-permission android:name=\"android.permission.INTERNET\" />',
+                '<uses-permission android:name=\"android.permission.INTERNET\" />\n    <uses-permission android:name=\"android.permission.RECORD_AUDIO\" />'
+              );
+              fs.writeFileSync(manifestPath, xml, 'utf8');
+            }
+            const varsPath = 'android/variables.gradle';
+            if (fs.existsSync(varsPath)) {
+              let vars = fs.readFileSync(varsPath, 'utf8');
+              vars = vars.replace(/compileSdkVersion\s*=\s*\d+/, 'compileSdkVersion = 36');
+              vars = vars.replace(/targetSdkVersion\s*=\s*\d+/, 'targetSdkVersion = 36');
+              fs.writeFileSync(varsPath, vars, 'utf8');
+            }
+          "
+          npx cap sync android
+
+      - name: Build Android Debug APK
+        working-directory: android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare APK artifact
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk ./G-Lamp-Control.apk
+
+      - name: Upload G-Lamp-Control.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: G-Lamp-Control-APK
+          path: G-Lamp-Control.apk
+          retention-days: 30

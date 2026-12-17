@@ -26,6 +26,9 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Setup Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Configure pre-installed Android SDK & accept licenses
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -85,6 +88,27 @@ jobs:
           }
           EOF
           npx cap sync android
+
+      - name: Configure Google Maven Central mirror
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat << 'EOF' > "$HOME/.gradle/init.d/maven-mirror.gradle"
+          def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+          allprojects {
+            buildscript {
+              repositories.all { repo ->
+                if (repo instanceof MavenArtifactRepository && repo.url.toString().startsWith("https://repo.maven.apache.org/maven2")) {
+                  repo.url = uri(mirrorUrl)
+                }
+              }
+            }
+            repositories.all { repo ->
+              if (repo instanceof MavenArtifactRepository && repo.url.toString().startsWith("https://repo.maven.apache.org/maven2")) {
+                repo.url = uri(mirrorUrl)
+              }
+            }
+          }
+          EOF
 
       - name: Build Android Debug APK
         working-directory: android

@@ -128,6 +128,18 @@ export const BluetoothScannerModal: React.FC<BluetoothScannerModalProps> = ({
     };
   }, [open, isNative, startNativeDiscovery, stopScan]);
 
+  // Re-check permissions, Bluetooth, and Location automatically when returning from Android Settings
+  useEffect(() => {
+    if (!open || !isNative) return;
+    const handleResume = () => {
+      if (document.visibilityState === 'visible' && !connectingDeviceId) {
+        startNativeDiscovery();
+      }
+    };
+    document.addEventListener('visibilitychange', handleResume);
+    return () => document.removeEventListener('visibilitychange', handleResume);
+  }, [open, isNative, connectingDeviceId, startNativeDiscovery]);
+
   // Escape key closes modal cleanly
   useEffect(() => {
     if (!open) return;
@@ -383,6 +395,9 @@ export const BluetoothScannerModal: React.FC<BluetoothScannerModalProps> = ({
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-[#9CA3B2]">
                     {t.scannerPairedSection} ({pairedDevices.length})
                   </h3>
+                  <p className="text-[11px] text-[#9CA3B2] leading-relaxed">
+                    {t.scannerPairedHint}
+                  </p>
                   <ul className="space-y-2">{pairedDevices.map(renderDeviceRow)}</ul>
                 </div>
               )}

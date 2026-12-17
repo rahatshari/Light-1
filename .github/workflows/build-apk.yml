@@ -53,6 +53,7 @@ jobs:
 
       - name: Generate and configure Android project
         run: |
+          node scripts/patch-android-ble.mjs
           if [ ! -d "android" ]; then
             npx cap add android
           fi

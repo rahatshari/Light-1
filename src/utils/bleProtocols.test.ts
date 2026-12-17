@@ -10,6 +10,8 @@ import {
   formatBytesHex,
   LIGHTING_SCENES,
   parseHexCommand,
+  pickBestNotifyCharacteristic,
+  pickBestWritableCharacteristic,
   validateAlarmInput,
 } from './bleProtocols';
 
@@ -106,4 +108,43 @@ test('validateAlarmInput enforces valid HH:MM format and non-empty label', () =>
     valid: false,
     errorKey: 'empty_label',
   });
+});
+
+test('pickBestWritableCharacteristic skips Generic Access 0x1800 in favor of vendor LED service', () => {
+  const discovered = [
+    {
+      serviceUuid: '00001800-0000-1000-8000-00805f9b34fb',
+      characteristicUuid: '00002a00-0000-1000-8000-00805f9b34fb',
+      canWrite: true,
+      canWriteWithoutResponse: false,
+      canNotify: false,
+    },
+    {
+      serviceUuid: '00001801-0000-1000-8000-00805f9b34fb',
+      characteristicUuid: '00002a05-0000-1000-8000-00805f9b34fb',
+      canWrite: false,
+      canWriteWithoutResponse: false,
+      canNotify: true,
+    },
+    {
+      serviceUuid: '0000ff00-0000-1000-8000-00805f9b34fb',
+      characteristicUuid: '0000ff01-0000-1000-8000-00805f9b34fb',
+      canWrite: true,
+      canWriteWithoutResponse: true,
+      canNotify: false,
+    },
+    {
+      serviceUuid: '0000ff00-0000-1000-8000-00805f9b34fb',
+      characteristicUuid: '0000ff02-0000-1000-8000-00805f9b34fb',
+      canWrite: false,
+      canWriteWithoutResponse: false,
+      canNotify: true,
+    },
+  ];
+
+  const writeChar = pickBestWritableCharacteristic(discovered, 'custom');
+  assert.equal(writeChar?.characteristicUuid, '0000ff01-0000-1000-8000-00805f9b34fb');
+
+  const notifyChar = pickBestNotifyCharacteristic(discovered, writeChar);
+  assert.equal(notifyChar?.characteristicUuid, '0000ff02-0000-1000-8000-00805f9b34fb');
 });

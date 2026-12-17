@@ -395,6 +395,90 @@ export function detectProtocolFromServices(serviceUuids: string[]): BleProtocolI
   return 'custom';
 }
 
+export interface CharacteristicCandidate {
+  serviceUuid: string;
+  characteristicUuid: string;
+  canWrite: boolean;
+  canWriteWithoutResponse: boolean;
+  canNotify: boolean;
+}
+
+const STANDARD_NON_LED_SERVICE_PREFIXES = [
+  '00001800', // Generic Access (e.g. writable Device Name 0x2A00)
+  '00001801', // Generic Attribute (Service Changed 0x2A05)
+  '0000180a', // Device Information
+  '0000180f', // Battery Service
+  '00001812', // Human Interface Device
+];
+
+export function isStandardNonLedService(serviceUuid: string): boolean {
+  const lower = serviceUuid.toLowerCase();
+  return STANDARD_NON_LED_SERVICE_PREFIXES.some(
+    (prefix) => lower === prefix || lower.startsWith(`${prefix}-`)
+  );
+}
+
+/**
+ * Selects the best writable GATT characteristic for LED control, prioritizing:
+ * 1) Exact protocol service + write characteristic UUID
+ * 2) Any writable characteristic in the matched protocol service
+ * 3) Any writable characteristic in a non-standard vendor service (preferring writeWithoutResponse)
+ * 4) Last resort: any writable characteristic
+ */
+export function pickBestWritableCharacteristic<T extends CharacteristicCandidate>(
+  discovered: T[],
+  detectedProtocol: BleProtocolId
+): T | null {
+  const writable = discovered.filter((d) => d.canWriteWithoutResponse || d.canWrite);
+  if (writable.length === 0) return null;
+
+  const preferred = BLE_PROTOCOLS[detectedProtocol];
+  const prefSvc = preferred.serviceUuid.toLowerCase();
+  const prefChar = preferred.writeCharUuid.toLowerCase();
+
+  const exact = writable.find(
+    (d) =>
+      d.serviceUuid.toLowerCase() === prefSvc &&
+      d.characteristicUuid.toLowerCase() === prefChar
+  );
+  if (exact) return exact;
+
+  const sameService = writable.filter((d) => d.serviceUuid.toLowerCase() === prefSvc);
+  if (sameService.length > 0) {
+    return sameService.find((d) => d.canWriteWithoutResponse) ?? sameService[0];
+  }
+
+  const vendorWritable = writable.filter((d) => !isStandardNonLedService(d.serviceUuid));
+  if (vendorWritable.length > 0) {
+    return vendorWritable.find((d) => d.canWriteWithoutResponse) ?? vendorWritable[0];
+  }
+
+  return writable.find((d) => d.canWriteWithoutResponse) ?? writable[0];
+}
+
+/**
+ * Selects a safe notify characteristic for optional chip handshakes,
+ * preferring the active LED service and avoiding Generic Attribute (0x1801).
+ */
+export function pickBestNotifyCharacteristic<T extends CharacteristicCandidate>(
+  discovered: T[],
+  chosenWrite: T | null
+): T | null {
+  const notifiable = discovered.filter(
+    (d) => d.canNotify && !isStandardNonLedService(d.serviceUuid)
+  );
+  if (notifiable.length === 0) return null;
+
+  if (chosenWrite) {
+    const sameSvc = notifiable.find(
+      (d) => d.serviceUuid.toLowerCase() === chosenWrite.serviceUuid.toLowerCase()
+    );
+    if (sameSvc) return sameSvc;
+  }
+
+  return notifiable[0];
+}
+
 export interface AlarmValidationResult {
   valid: boolean;
   errorKey?: 'invalid_time' | 'empty_label';

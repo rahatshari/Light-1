@@ -10,6 +10,8 @@ import {
   BleProtocolId,
   detectProtocolFromServices,
   OPTIONAL_BLE_SERVICES,
+  pickBestNotifyCharacteristic,
+  pickBestWritableCharacteristic,
 } from './bleProtocols';
 import {
   mergeAndSortScannedDevices,
@@ -389,7 +391,7 @@ export class LampBluetoothClient {
 
     await BleClient.requestLEScan(
       {
-        allowDuplicates: false,
+        allowDuplicates: true,
         scanMode: ScanMode.SCAN_MODE_LOW_LATENCY,
       },
       (result) => {
@@ -492,11 +494,13 @@ export class LampBluetoothClient {
     let lastConnectError: unknown = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        try {
-          await BleClient.disconnect(device.deviceId);
-          await delay(200);
-        } catch {
-          // Device not previously connected
+        if (attempt > 1 || this.nativeDevice?.deviceId === device.deviceId) {
+          try {
+            await BleClient.disconnect(device.deviceId);
+            await delay(250);
+          } catch {
+            // Device not previously connected
+          }
         }
         logs.push(`Connecting native GATT (attempt ${attempt}/3)...`);
         await BleClient.connect(
@@ -506,7 +510,7 @@ export class LampBluetoothClient {
             this.nativeActiveChar = null;
             this.onDisconnectCallback?.();
           },
-          { timeout: 10000 }
+          { timeout: 15000, skipDescriptorDiscovery: true }
         );
         connected = true;
         logs.push('Native Android GATT connection established.');
@@ -516,7 +520,7 @@ export class LampBluetoothClient {
         const msg = err instanceof Error ? err.message : String(err);
         logs.push(`Attempt ${attempt} failed: ${msg}`);
         if (attempt < 3) {
-          await delay(550);
+          await delay(600);
         }
       }
     }
@@ -530,20 +534,37 @@ export class LampBluetoothClient {
       );
     }
 
-    await delay(350);
+    await delay(300);
 
     logs.push('Discovering all native GATT services...');
-    const nativeServices: BleService[] = await withTimeout(
+    let nativeServices: BleService[] = await withTimeout(
       BleClient.getServices(device.deviceId),
       8000,
       'getServices'
     );
+    if (nativeServices.length === 0) {
+      logs.push('Initial service cache empty; refreshing Android GATT cache...');
+      try {
+        await withTimeout(
+          BleClient.discoverServices(device.deviceId),
+          8000,
+          'discoverServices'
+        );
+        nativeServices = await withTimeout(
+          BleClient.getServices(device.deviceId),
+          8000,
+          'getServices'
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logs.push(`GATT cache refresh failed: ${msg}`);
+      }
+    }
     logs.push(`Discovered ${nativeServices.length} GATT service(s).`);
 
     this.nativeCharMap.clear();
     const discovered: DiscoveredCharacteristic[] = [];
     const serviceUuids: string[] = [];
-    let firstNotify: DiscoveredCharacteristic | null = null;
 
     for (const service of nativeServices) {
       serviceUuids.push(service.uuid);
@@ -560,35 +581,30 @@ export class LampBluetoothClient {
           `${service.uuid.toLowerCase()}::${char.uuid.toLowerCase()}`,
           entry
         );
-        if (entry.canNotify && !firstNotify) {
-          firstNotify = entry;
-        }
-      }
-    }
-
-    if (firstNotify) {
-      try {
-        await BleClient.startNotifications(
-          device.deviceId,
-          firstNotify.serviceUuid,
-          firstNotify.characteristicUuid,
-          () => undefined
-        );
-        logs.push(`Enabled notifications on ${firstNotify.characteristicUuid}`);
-      } catch {
-        // Optional handshake; safe to continue
       }
     }
 
     const detectedProtocol = detectProtocolFromServices(serviceUuids);
     const preferred = BLE_PROTOCOLS[detectedProtocol];
-    const exactKey = `${preferred.serviceUuid.toLowerCase()}::${preferred.writeCharUuid.toLowerCase()}`;
-    let chosenEntry: DiscoveredCharacteristic | null =
-      this.nativeCharMap.get(exactKey) ?? null;
+    const chosenEntry = pickBestWritableCharacteristic(discovered, detectedProtocol);
 
-    if (!chosenEntry) {
-      chosenEntry =
-        discovered.find((d) => d.canWriteWithoutResponse || d.canWrite) ?? null;
+    const notifyTarget = pickBestNotifyCharacteristic(discovered, chosenEntry);
+    if (notifyTarget) {
+      try {
+        await withTimeout(
+          BleClient.startNotifications(
+            device.deviceId,
+            notifyTarget.serviceUuid,
+            notifyTarget.characteristicUuid,
+            () => undefined
+          ),
+          2500,
+          'startNotifications'
+        );
+        logs.push(`Enabled notifications on ${notifyTarget.characteristicUuid}`);
+      } catch {
+        // Optional handshake; safe to continue
+      }
     }
 
     if (chosenEntry) {
@@ -741,7 +757,6 @@ export class LampBluetoothClient {
     this.charMap.clear();
     const discovered: DiscoveredCharacteristic[] = [];
     const serviceUuids: string[] = [];
-    const notifyChars: WebBleCharacteristic[] = [];
 
     for (const service of primaryServices) {
       serviceUuids.push(service.uuid);
@@ -760,48 +775,37 @@ export class LampBluetoothClient {
             `${service.uuid.toLowerCase()}::${char.uuid.toLowerCase()}`,
             char
           );
-          if (entry.canNotify) {
-            notifyChars.push(char);
-          }
         }
       } catch {
         logs.push(`Skipped restricted service ${service.uuid}`);
       }
     }
 
-    // Subscribe to first notify characteristic (required by some JieLi/Beken/SmartLight chips)
-    if (notifyChars.length > 0 && notifyChars[0].startNotifications) {
-      try {
-        await notifyChars[0].startNotifications();
-        logs.push(`Enabled notifications on ${notifyChars[0].uuid}`);
-      } catch {
-        // Optional handshake; safe to ignore if chip rejects CCCD write
-      }
-    }
-
     const detectedProtocol = detectProtocolFromServices(serviceUuids);
     const preferred = BLE_PROTOCOLS[detectedProtocol];
 
-    let chosenChar: WebBleCharacteristic | null = null;
-    let chosenServiceUuid: string | null = null;
-    let chosenCharUuid: string | null = null;
+    const chosenEntry = pickBestWritableCharacteristic(discovered, detectedProtocol);
+    const chosenServiceUuid = chosenEntry?.serviceUuid ?? null;
+    const chosenCharUuid = chosenEntry?.characteristicUuid ?? null;
+    const chosenChar = chosenEntry
+      ? this.charMap.get(
+          `${chosenEntry.serviceUuid.toLowerCase()}::${chosenEntry.characteristicUuid.toLowerCase()}`
+        ) ?? null
+      : null;
 
-    const exactKey = `${preferred.serviceUuid.toLowerCase()}::${preferred.writeCharUuid.toLowerCase()}`;
-    if (this.charMap.has(exactKey)) {
-      chosenChar = this.charMap.get(exactKey)!;
-      chosenServiceUuid = preferred.serviceUuid;
-      chosenCharUuid = preferred.writeCharUuid;
-    } else {
-      const firstWritable = discovered.find(
-        (d) => d.canWriteWithoutResponse || d.canWrite
-      );
-      if (firstWritable) {
-        chosenChar =
-          this.charMap.get(
-            `${firstWritable.serviceUuid.toLowerCase()}::${firstWritable.characteristicUuid.toLowerCase()}`
-          ) ?? null;
-        chosenServiceUuid = firstWritable.serviceUuid;
-        chosenCharUuid = firstWritable.characteristicUuid;
+    // Subscribe to a vendor notify characteristic (required by some JieLi/Beken/SmartLight chips)
+    const notifyEntry = pickBestNotifyCharacteristic(discovered, chosenEntry);
+    const notifyChar = notifyEntry
+      ? this.charMap.get(
+          `${notifyEntry.serviceUuid.toLowerCase()}::${notifyEntry.characteristicUuid.toLowerCase()}`
+        )
+      : undefined;
+    if (notifyChar?.startNotifications) {
+      try {
+        await withTimeout(notifyChar.startNotifications(), 2500, 'startNotifications');
+        logs.push(`Enabled notifications on ${notifyChar.uuid}`);
+      } catch {
+        // Optional handshake; safe to ignore if chip rejects CCCD write
       }
     }
 

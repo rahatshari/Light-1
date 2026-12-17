@@ -116,6 +116,8 @@ export const COPY = {
     scannerStopBtn: 'স্ক্যান বন্ধ',
     scannerClose: 'বন্ধ করুন',
     scannerPairedSection: 'ফোনে পেয়ার করা ডিভাইস',
+    scannerPairedHint:
+      'ফোনে পেয়ার করা অডিও স্পিকার কানেক্ট না হলে, উপরের "কাছাকাছি BLE ডিভাইস" তালিকা থেকে ল্যাম্পের BLE নামটি বেছে নিন।',
     scannerNearbySection: 'কাছাকাছি BLE ডিভাইস',
     scannerLikelyLamp: 'ল্যাম্প হতে পারে',
     scannerUnnamed: 'নামহীন BLE ডিভাইস',
@@ -249,6 +251,8 @@ export const COPY = {
     scannerStopBtn: 'Stop Scan',
     scannerClose: 'Close',
     scannerPairedSection: 'Paired on This Phone',
+    scannerPairedHint:
+      'If a phone-paired audio speaker fails to connect, pick the lamp’s BLE entry from "Nearby BLE Devices" above instead.',
     scannerNearbySection: 'Nearby BLE Devices',
     scannerLikelyLamp: 'Likely Lamp',
     scannerUnnamed: 'Unnamed BLE Device',
